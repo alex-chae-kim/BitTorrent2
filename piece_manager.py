@@ -6,10 +6,12 @@ Storage model: one pre-allocated file of ``file_size`` bytes at
 seek-and-write with no reassembly pass at the end.
 """
 
-# Owner: Alex
+# Owner: Alex (Bitfield), Ethan (PieceManager)
+
+from __future__ import annotations
 
 import math
-from __future__ import annotations
+import os
 
 from config import CommonConfig
 
@@ -90,91 +92,89 @@ class Bitfield:
 class PieceManager:
     """This peer's pieces plus the file they are stored in."""
 
-    def __init__(
-        self,
-        config: CommonConfig,
-        peer_id: int,
-        working_dir: str,
-        has_file: bool,
-    ) -> None:
-        """Create ``peer_<peer_id>/`` and open the data file.
+    def __init__(self, config: CommonConfig, peer_id: int, working_dir: str, has_file: bool,) -> None:
+        """Create ``peer_<peer_id>/`` and open the data file."""
+        self._config = config
+        self._num_pieces = config.num_pieces
+        self._bitfield = Bitfield(self._num_pieces)
 
-        Parameters
-        ----------
-        config:
-            Supplies ``file_name``, ``file_size``, ``piece_size`` and
-            ``num_pieces``.
-        has_file:
-            ``True`` for a seed: the file must already exist in
-            ``peer_<peer_id>/`` at the full ``file_size`` (see
-            ``scripts/make_test_file.py``) and the bitfield starts complete.
-            ``False``: pre-allocate a sparse file of ``file_size`` zero bytes
-            and start with an empty bitfield.
-        """
-        raise NotImplementedError
+        peer_dir = os.path.join(working_dir, f"peer_{peer_id}")
+        os.makedirs(peer_dir, exist_ok=True)
+        self.path = os.path.join(peer_dir, config.file_name)
+
+        if has_file:
+            actual = os.path.getsize(self.path)  # FileNotFoundError if absent
+            if actual != config.file_size:
+                raise ValueError(
+                    f"{self.path} is {actual} bytes, expected "
+                    f"{config.file_size} from Common.cfg"
+                )
+            self._file = open(self.path, "r+b")
+            for i in range(self._num_pieces):
+                self._bitfield.set(i)
+        else:
+            # "w+b" discards any partial copy from an earlier run, truncate extends to file_size without writing data.
+            self._file = open(self.path, "w+b")
+            self._file.truncate(config.file_size)
 
     @property
     def bitfield(self) -> Bitfield:
-        """This peer's bitfield. Mutated only through :meth:`write_piece`."""
-        raise NotImplementedError
+        """This peer's bitfield."""
+        return self._bitfield
 
     def read_piece(self, index: int) -> bytes:
-        """Read piece *index* from disk; ``piece_length(index)`` bytes.
-
-        Raises
-        ------
-        ValueError
-            If the piece is not owned -- never serve a piece we lack.
+        """Read piece index from disk, ``piece_length(index)`` bytes.
         """
-        raise NotImplementedError
+        if not self.has_piece(index):
+            raise ValueError(f"piece {index} is not owned")
+        length = self.piece_length(index)
+        self._file.seek(index * self._config.piece_size)
+        data = self._file.read(length)
+        if len(data) != length:
+            raise OSError(f"short read of piece {index}: {len(data)}/{length}")
+        return data
 
     def write_piece(self, index: int, data: bytes) -> None:
-        """Write *data* at offset ``index * piece_size`` and set the bit.
-
-        Flush to disk before returning, so a ``have`` broadcast is never
-        ahead of the bytes. Writing a piece already owned is a no-op.
-
-        Raises
-        ------
-        ValueError
-            If ``len(data) != piece_length(index)``.
-        """
-        raise NotImplementedError
+        """Write data at offset ``index * piece_size`` and set the bit."""
+        length = self.piece_length(index) 
+        if len(data) != length:
+            raise ValueError(
+                f"piece {index} is {len(data)} bytes, expected {length}"
+            )
+        if self.has_piece(index):
+            return
+        self._file.seek(index * self._config.piece_size)
+        self._file.write(data)
+        self._file.flush()
+        self._bitfield.set(index)
 
     def has_piece(self, index: int) -> bool:
         """Whether this peer owns piece *index*."""
-        raise NotImplementedError
+        return self._bitfield.has(index)
 
     def count(self) -> int:
         """Number of pieces owned -- the count in the "downloaded" log line."""
-        raise NotImplementedError
+        return self._bitfield.count()
 
     def is_complete(self) -> bool:
         """Whether this peer has the whole file."""
-        raise NotImplementedError
+        return self._bitfield.is_complete()
 
     def interesting_pieces(self, their_bitfield: Bitfield) -> list[int]:
-        """Indices *their_bitfield* has that this peer lacks, ascending.
-
-        Empty means send ``not interested``. Excludes nothing on the basis of
-        outstanding requests; peerProcess.py subtracts its requested set.
-        """
-        raise NotImplementedError
+        """Indices iheir_bitfield has that this peer lacks, ascending."""
+        return self._bitfield.missing_from(their_bitfield)
 
     def piece_length(self, index: int) -> int:
-        """Length of piece *index* in bytes.
-
-        ``piece_size`` for every piece except the last, which is
-        ``file_size - (num_pieces - 1) * piece_size`` whenever that is
-        smaller.
-
-        Raises
-        ------
-        IndexError
-            If *index* is outside ``range(num_pieces)``.
-        """
-        raise NotImplementedError
+        """Length of piece *index* in bytes. Final piece will be different size if it's shorter than the allowed size."""
+        if not 0 <= index < self._num_pieces:
+            raise IndexError(
+                f"piece index {index} outside range({self._num_pieces})"
+            )
+        if index == self._num_pieces - 1:
+            return self._config.file_size - index * self._config.piece_size
+        return self._config.piece_size
 
     def close(self) -> None:
         """Flush and close the data file. Safe to call twice."""
-        raise NotImplementedError
+        if not self._file.closed:
+            self._file.close()
