@@ -1,19 +1,8 @@
 """The graded per-peer log file.
 
-Responsibility
---------------
-Write ``log_peer_[peerID].log`` in the working directory with exactly the
-wording the project spec requires. One method per required line, flushed on
+Writes ``log_peer_[peerID].log`` in the working directory with exactly the
+wording in the project spec. One method per required line, flushed on
 every write.
-
-This module must NOT:
-  * invent, reword, or reorder log text -- the format strings below are the
-    spec and the grader matches on them;
-  * write anything else to the log file (debug output goes to stderr);
-  * open sockets or import connection.py, scheduler.py or peerProcess.py.
-
-The timestamp format is ours to choose but must include date, hour, minute and
-second; :data:`TIME_FORMAT` fixes that choice for every peer.
 """
 
 # Owner: Alex
