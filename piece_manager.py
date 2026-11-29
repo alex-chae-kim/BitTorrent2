@@ -161,7 +161,7 @@ class PieceManager:
         return self._bitfield.is_complete()
 
     def interesting_pieces(self, their_bitfield: Bitfield) -> list[int]:
-        """Indices iheir_bitfield has that this peer lacks, ascending."""
+        """Indices their_bitfield has that this peer lacks, ascending."""
         return self._bitfield.missing_from(their_bitfield)
 
     def piece_length(self, index: int) -> int:
