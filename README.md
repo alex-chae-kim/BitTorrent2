@@ -71,7 +71,7 @@ pieces to `peer_<peerID>/` and its log to `log_peer_<peerID>.log` there.
    ```
 
 Running fewer than six peers is fine -- trim `PeerInfo.cfg` to the peers you
-intend to start, since `check_termination` waits for every peer listed there.
+intend to start, since `all_peers_have_complete_file` waits for every peer listed there.
 
 ## Module ownership
 
@@ -81,15 +81,15 @@ in both places.
 
 | Module | Owner | Responsibility | May import |
 | --- | --- | --- | --- |
-| `config.py` | Blake Crawford | Parse `Common.cfg` / `PeerInfo.cfg`; `peers_before` | stdlib only |
-| `piece_manager.py` | Unclaimed | Bitfield + pieces on disk in `peer_<ID>/` | `config` |
+| `config.py` | Blake | Parse `Common.cfg` / `PeerInfo.cfg`; `peers_before` | stdlib only |
+| `piece_manager.py` | Ethan | Bitfield + pieces on disk in `peer_<ID>/` | `config` |
 | `logger.py` | Alex | The graded log, exact wording | stdlib only |
 | `messages.py` | Ethan | Handshake and message framing | stdlib only |
-| `connection.py` | Unclaimed | One TCP link per neighbour; transport only | `config`, `messages`, `piece_manager` |
+| `connection.py` | Ethan | One TCP link per neighbour; transport only | `config`, `messages`, `piece_manager` |
 | `scheduler.py` | Blake | Preferred / optimistic selection, timer loops | stdlib only |
-| `peerProcess.py` | Unclaimed (integration shared) | Startup, shared state, handlers, termination | all of the above |
+| `peerProcess.py` | Shared | Startup, shared state, handlers, termination | all of the above |
 | `scripts/` | Unclaimed | Test file, clean, verify | -- |
-| Integration | shared | End-to-end runs, multi-host testing | -- |
+| Integration | Shared | End-to-end runs, multi-host testing | -- |
 
 **Dependency rule:** dependencies point downward only. `config`, `messages`,
 `piece_manager` and `logger` must never import `connection`, `scheduler` or

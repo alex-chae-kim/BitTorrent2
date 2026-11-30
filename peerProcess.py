@@ -1,124 +1,129 @@
-"""Entry point and shared state for one peer.
+"""
+Run one peer and coordinate its connections, handlers, and lifecycle.
 
-Run from the working directory -- the directory holding ``Common.cfg`` and
-``PeerInfo.cfg`` -- as::
-
-    python peerProcess.py <peerID>
-
-Responsibility
---------------
-Wire everything together and own the state that is global to this peer rather
-than to one neighbour: the connections table, the set of piece indices
-currently requested from *someone*, the current preferred set, and the
-optimistic neighbour. All protocol decisions live here; the modules below
-(config, messages, piece_manager, logger, connection, scheduler) stay
-unaware of each other's policy.
-
-Concurrency model: asyncio, one event loop. ``PeerProcess.run`` opens an
-:class:`asyncio.TaskGroup` (Python 3.11+) holding the listener, one reader
-task per connection, and the two timer loops from scheduler.py. Because every
-handler runs on that single loop, no locks are needed around the shared state
-below -- but every handler must stay non-blocking: file I/O through
-:class:`~piece_manager.PieceManager` is the one place that briefly blocks, and
-it is deliberately kept to whole-piece reads and writes.
-
-Note
-----
-If this file grows past roughly 400 lines, split the ``handle_*`` methods out
-into ``protocol.py`` and keep only startup, shared state and shutdown here.
+Owns shared peer state and protocol decisions; supporting modules provide
+configuration, messaging, storage, logging, transport, and scheduling.
 """
 
-# Owner: Unclaimed (integration is shared)
+# Owner: Shared
 
 from __future__ import annotations
 
 import asyncio
+import os
 import random
+import sys
 from typing import Optional
 
-from config import CommonConfig, PeerInfo
+import messages
+from config import (
+    ConfigError,
+    load_common,
+    load_peer_info,
+)
 from connection import Connection
 from logger import PeerLogger
 from piece_manager import PieceManager
-from scheduler import NeighborSnapshot
+from scheduler import (
+    NeighborSnapshot,
+    run_optimistic_timer,
+    run_preferred_timer,
+)
 
-#: Interface to listen on. ``PeerInfo.cfg`` gives a host per peer, but that is
-#: the address other peers dial; locally we bind every interface so the same
-#: config works for multi-host testing.
 LISTEN_HOST = "0.0.0.0"
-
-#: Grace period after the last peer completes, so final ``have`` messages are
-#: delivered before sockets close.
 SHUTDOWN_GRACE = 2.0
 
 
 class PeerProcess:
-    """One running peer: its state, its handlers, its lifecycle."""
+    """This local peer's state, handlers and lifecycle."""
 
     def __init__(self, peer_id: int, working_dir: str = ".") -> None:
-        """Set up state from the configs in *working_dir*.
-
-        Loads ``Common.cfg`` and ``PeerInfo.cfg``, finds our own
-        :class:`~config.PeerInfo` entry, and creates the
-        :class:`~piece_manager.PieceManager` and
-        :class:`~logger.PeerLogger`. Opens no sockets -- that is
-        :meth:`run`.
-
-        Shared state established here:
-
-        ``connections``
-            ``dict[int, Connection]`` keyed by remote peer ID. A peer appears
-            once, whether we dialled it or it dialled us.
-        ``requested``
-            ``set[int]`` of piece indices with an outstanding request to any
-            neighbour. A piece in this set is not requested again; it is
-            discarded when the piece arrives or when the neighbour chokes us.
-        ``preferred``
-            ``set[int]`` of currently preferred neighbour IDs.
-        ``optimistic``
-            ``Optional[int]``, the current optimistic neighbour.
-
-        Raises
-        ------
-        config.ConfigError
-            Raised when a config file is missing or invalid.
         """
-        self.peer_id: int
-        self.working_dir: str
-        self.common: CommonConfig
-        self.peers: list[PeerInfo]
-        self.me: PeerInfo
-        self.pieces: PieceManager
-        self.log: PeerLogger
-        self.connections: dict[int, Connection]
-        self.requested: set[int]
-        self.preferred: set[int]
-        self.optimistic: Optional[int]
-        self.rng: random.Random
-        self._task_group: Optional[asyncio.TaskGroup]
-        self._server: Optional[asyncio.Server]
-        raise NotImplementedError
+        Loads ``Common.cfg`` and ``PeerInfo.cfg`` as well as the local
+        peer. Sets up PieceManager and PeerLogger. Defines all expected
+        shared state fields.
+        """
+
+        self.peer_id = peer_id
+        self.working_dir = working_dir
+        self.common = load_common(os.path.join(working_dir, "Common.cfg"))
+        self.peers = load_peer_info(os.path.join(working_dir, "PeerInfo.cfg"))
+
+        # The actual peer running this program
+        local_peer = next(
+            (peer for peer in self.peers if peer.peer_id == peer_id),
+            None,
+        )
+        if local_peer is None:
+            raise ConfigError(f"Peer ID {peer_id} not found in peer list")
+        self.local_peer = local_peer
+
+        self.piece_manager = PieceManager(
+            self.common,
+            self.peer_id,
+            self.working_dir,
+            self.local_peer.has_file,
+        )
+        self.peer_logger = PeerLogger(self.peer_id, self.working_dir)
+        self.connections: dict[int, Connection] = {}
+        self.requested: set[int] = set()
+        self.preferred: set[int] = set()
+        self.optimistic: Optional[int] = None
+        self.rng = random.Random()
+        self._task_group: Optional[asyncio.TaskGroup] = None
+        self._server: Optional[asyncio.Server] = None
+        self._run_task: Optional[asyncio.Task[None]] = None
+        self._shutdown_started = False
 
     # --- lifecycle ---------------------------------------------------------
 
     async def run(self) -> None:
-        """Start listening, dial earlier peers, run until termination.
-
-        Order matters: bind the listener *before* dialling, so a later peer
-        that starts while we are still dialling can reach us. Then, inside one
-        ``asyncio.TaskGroup``:
-
-        1. serve the listening socket;
-        2. dial every peer from :func:`config.peers_before` (with retries --
-           peers are started by hand and an earlier one may still be coming
-           up);
-        3. start the preferred and optimistic timers from scheduler.py;
-        4. one reader task per connection, added as connections appear.
-
-        Returns when :meth:`check_termination` holds and :meth:`shutdown` has
-        cancelled the group.
         """
-        raise NotImplementedError
+        Starts listening and dials earlier peer. Sets up the 
+        preffered and optimistic peer (un)choking tasks.
+        Runs until termination.
+        """
+
+        # This is the overall run() task. Doesn't change.
+        self._run_task = asyncio.current_task()
+
+        try:
+            # This TaskGroup() is a parent for our (un)choking tasks
+            async with asyncio.TaskGroup() as task_group:
+                self._task_group = task_group
+                await self._serve()
+                await self._dial_earlier_peers()
+
+                task_group.create_task(
+                    run_preferred_timer(
+                        interval=self.common.unchoking_interval,
+                        get_neighbors=self.neighbor_snapshots,
+                        get_optimistic_id=lambda: self.optimistic,
+                        apply=self.apply_preferred,
+                        reset_counters=self.reset_interval_counters,
+                        k=self.common.num_preferred,
+                        have_complete=self.piece_manager.is_complete,
+                        rng=self.rng,
+                    ),
+                    name="preferred-neighbor-timer",
+                )
+                task_group.create_task(
+                    run_optimistic_timer(
+                        interval=self.common.optimistic_interval,
+                        get_neighbors=self.neighbor_snapshots,
+                        apply=self.apply_optimistic,
+                        rng=self.rng,
+                    ),
+                    name="optimistic-neighbor-timer",
+                )
+
+                await asyncio.Future()
+        except asyncio.CancelledError:
+            if not self._shutdown_started:
+                raise
+        finally:
+            self._task_group = None
+            self._run_task = None
 
     async def _serve(self) -> None:
         """Run the listening socket, registering each inbound neighbour."""
@@ -235,7 +240,7 @@ class PeerProcess:
         6. re-evaluate interest with **every** neighbour, since this piece may
            have been the last one that made some of them interesting;
         7. send the next request to this neighbour if still unchoked;
-        8. :meth:`check_termination`.
+        8. :meth:`all_peers_have_complete_file`.
 
         A duplicate or unrequested piece is dropped after step 1.
         """
@@ -280,11 +285,22 @@ class PeerProcess:
 
     def neighbor_snapshots(self) -> list[NeighborSnapshot]:
         """Snapshot every connection for the selection functions."""
-        raise NotImplementedError
+        return [
+            NeighborSnapshot(
+                peer_id=peer_id,
+                peer_interested=connection.peer_interested,
+                am_choking=connection.am_choking,
+                bytes_received_this_interval=(
+                    connection.bytes_received_this_interval
+                ),
+            )
+            for peer_id, connection in self.connections.items()
+        ]
 
     def reset_interval_counters(self) -> None:
         """Zero every neighbour's ``bytes_received_this_interval``."""
-        raise NotImplementedError
+        for connection in self.connections.values():
+            connection.reset_interval_counter()
 
     async def apply_preferred(
         self,
@@ -292,62 +308,105 @@ class PeerProcess:
         to_unchoke_ids: list[int],
         to_choke_ids: list[int],
     ) -> None:
-        """Apply a :func:`scheduler.select_preferred` decision.
+        """Apply preferred-neighbour changes and log when the set changes."""
+        preferred_set = set(preferred_ids)
+        if preferred_set != self.preferred:
+            self.peer_logger.log_preferred(preferred_ids)
 
-        Logs ``has the preferred neighbors``, sends ``unchoke`` to each newly
-        unchoked neighbour and ``choke`` to each newly choked one, and updates
-        ``preferred`` and the ``am_choking`` flags.
-        """
-        raise NotImplementedError
+        for peer_id in to_unchoke_ids:
+            connection = self.connections[peer_id]
+            if connection.am_choking:
+                await connection.send(messages.build_unchoke())
+                connection.am_choking = False
+
+        for peer_id in to_choke_ids:
+            connection = self.connections[peer_id]
+            if not connection.am_choking:
+                await connection.send(messages.build_choke())
+                connection.am_choking = True
+
+        self.preferred = preferred_set
 
     async def apply_optimistic(self, peer_id: Optional[int]) -> None:
-        """Apply a :func:`scheduler.select_optimistic` decision.
+        """Apply and log a selected optimistic neighbour, if any."""
+        if peer_id is None:
+            return
 
-        ``None`` leaves the current neighbour in place and logs nothing.
-        Otherwise log ``has the optimistically unchoked neighbor``, send
-        ``unchoke`` if we are choking them, and store the new ID. The
-        previous optimistic neighbour is *not* choked here -- it is choked by
-        the next preferred-neighbour tick if it is not preferred.
-        """
-        raise NotImplementedError
+        connection = self.connections[peer_id]
+        self.peer_logger.log_optimistic(peer_id)
+        if connection.am_choking:
+            await connection.send(messages.build_unchoke())
+            connection.am_choking = False
+        self.optimistic = peer_id
 
     # --- termination -------------------------------------------------------
 
-    def check_termination(self) -> bool:
-        """Whether this peer and every neighbour hold the complete file.
+    def all_peers_have_complete_file(self) -> bool:
+        """Return whether this peer and all configured neighbours are complete."""
+        if not self.piece_manager.is_complete():
+            return False
 
-        Requires a connection to every other peer in ``PeerInfo.cfg``, each
-        with a complete ``their_bitfield``, plus our own
-        :meth:`~piece_manager.PieceManager.is_complete`. Knowledge of a
-        neighbour's completeness comes only from its bitfield plus the
-        ``have`` messages it sent us.
-        """
-        raise NotImplementedError
+        for peer in self.peers:
+            if peer.peer_id == self.peer_id:
+                continue
+            connection = self.connections.get(peer.peer_id)
+            if (
+                connection is None
+                or not connection.their_bitfield.is_complete()
+            ):
+                return False
+
+        return True
 
     async def shutdown(self) -> None:
-        """Close everything down cleanly.
+        """Close peer resources and stop the run task."""
+        if self._shutdown_started:
+            return
+        self._shutdown_started = True
 
-        Waits :data:`SHUTDOWN_GRACE` seconds so last-moment ``have``
-        messages land, then stops the listener, closes every connection,
-        closes the piece manager and the log, and cancels the task group.
-        Idempotent.
-        """
-        raise NotImplementedError
+        await asyncio.sleep(SHUTDOWN_GRACE)
+
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+
+        for connection in self.connections.values():
+            await connection.close()
+        self.connections.clear()
+
+        self.piece_manager.close()
+        self.peer_logger.close()
+
+        if self._run_task is not None and not self._run_task.done():
+            self._run_task.cancel()
 
 
 def main(argv: list[str]) -> int:
-    """Parse ``argv``, build a :class:`PeerProcess`, and run it.
-
-    ``argv[1]`` is the peer ID; anything else is a usage error on stderr with
-    a non-zero exit status. The working directory is the process's current
-    directory, per the spec.
-
-    Returns
-    -------
-    int
-        Process exit status: ``0`` on normal termination.
     """
-    raise NotImplementedError
+    Parse ``argv``, built the PeerProcess instance and run it.
+    """
+    program = argv[0] if argv else "peerProcess.py"
+    if len(argv) != 2:
+        print("Error: expected exactly one peer ID argument.")
+        print(f"Expected usage: {program} <peerID>")
+        return 2
+
+    try:
+        peer_id = int(argv[1])
+    except ValueError:
+        print("Error: peer ID must be an integer.")
+        print(f"Expected usage: {program} <peerID>")
+        return 2
+
+    try:
+        peer = PeerProcess(peer_id)
+    except ConfigError as error:
+        print(error)
+        return 1
+
+    asyncio.run(peer.run())
+    return 0
 
 
 if __name__ == "__main__":
