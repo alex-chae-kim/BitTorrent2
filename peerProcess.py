@@ -126,6 +126,8 @@ class PeerProcess:
                     name="optimistic-neighbor-timer",
                 )
 
+                # Catches a config with only one peer that contains the file.
+                self._check_termination()
                 await asyncio.Future()
         except asyncio.CancelledError:
             if not self._shutdown_started:
