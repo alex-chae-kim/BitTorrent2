@@ -144,4 +144,6 @@ def parse_payload(msg_type: int, payload: bytes) -> object:
             raise ProtocolError('piece payload must have 4 byte index')
         return int.from_bytes(payload[0:INDEX_LEN], 'big'), payload[INDEX_LEN:]
 
+    raise ProtocolError(f'unknown message type {msg_type}')
+
     raise ProtocolError(f'received unrecognizeable message of type {msg_type}')
