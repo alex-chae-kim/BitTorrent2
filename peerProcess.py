@@ -20,10 +20,11 @@ from config import (
     ConfigError,
     load_common,
     load_peer_info,
+    peers_before,
 )
-from connection import Connection
-from logger import PeerLogger
-from piece_manager import PieceManager
+from connection import Connection, connect_to, start_listener
+from logger import PeerLogger, debug
+from piece_manager import Bitfield, PieceManager
 from scheduler import (
     NeighborSnapshot,
     run_optimistic_timer,
@@ -32,6 +33,13 @@ from scheduler import (
 
 LISTEN_HOST = "0.0.0.0"
 SHUTDOWN_GRACE = 2.0
+# Extra dial attempts (1 s apart) per earlier peer, so a peer that is started
+# a moment before its predecessor is listening still connects.
+DIAL_RETRIES = 30
+
+# Errors that mean the neighbour's socket is gone. IncompleteReadError (EOF
+# mid-message) is an EOFError; TimeoutError is an OSError.
+CONNECTION_LOST_ERRORS = (EOFError, ConnectionError, OSError)
 
 
 class PeerProcess:
@@ -69,6 +77,7 @@ class PeerProcess:
         self.requested: set[int] = set()
         self.preferred: set[int] = set()
         self.optimistic: Optional[int] = None
+        self._awaiting_first_message: set[int] = set()
         self.rng = random.Random()
         self._task_group: Optional[asyncio.TaskGroup] = None
         self._server: Optional[asyncio.Server] = None
@@ -117,6 +126,8 @@ class PeerProcess:
                     name="optimistic-neighbor-timer",
                 )
 
+                # Catches a config with only one peer that contains the file.
+                self._check_termination()
                 await asyncio.Future()
         except asyncio.CancelledError:
             if not self._shutdown_started:
@@ -126,8 +137,23 @@ class PeerProcess:
             self._run_task = None
 
     async def _serve(self) -> None:
-        """Run the listening socket, registering each inbound neighbour."""
-        raise NotImplementedError
+        """Start the listening socket, registering each inbound neighbour."""
+
+        async def on_connection(conn: Connection) -> None:
+            await self.register(conn, inbound=True)
+
+        valid_ids = {
+            peer.peer_id for peer in self.peers if peer.peer_id != self.peer_id
+        }
+        self._server = await start_listener(
+            LISTEN_HOST,
+            self.local_peer.port,
+            self.peer_id,
+            self.common.num_pieces,
+            valid_ids,
+            on_connection,
+            piece_size=self.common.piece_size,
+        )
 
     async def _dial_earlier_peers(self) -> None:
         """Dial every peer listed before us, in file order.
@@ -135,7 +161,19 @@ class PeerProcess:
         Logs ``makes a connection to`` per success, registers the
         connection, and sends our bitfield.
         """
-        raise NotImplementedError
+        for peer in peers_before(self.peers, self.peer_id):
+            try:
+                conn = await connect_to(
+                    peer,
+                    self.peer_id,
+                    self.common.num_pieces,
+                    retries=DIAL_RETRIES,
+                    piece_size=self.common.piece_size,
+                )
+            except (messages.ProtocolError, *CONNECTION_LOST_ERRORS) as err:
+                debug(f"could not connect to peer {peer.peer_id}: {err!r}")
+                continue
+            await self.register(conn, inbound=False)
 
     async def register(self, conn: Connection, inbound: bool) -> None:
         """Add *conn* to ``connections``, log it, send our bitfield, read it.
@@ -145,7 +183,31 @@ class PeerProcess:
         connection claiming an ID we already hold is closed and dropped.
         Starts the reader task for *conn* in the task group.
         """
-        raise NotImplementedError
+        peer_id = conn.remote_id
+        assert peer_id is not None, "register() needs a handshaken connection"
+
+        if self._shutdown_started or self._task_group is None:
+            await conn.close()
+            return
+        if peer_id in self.connections:
+            debug(f"dropping duplicate connection from peer {peer_id}")
+            await conn.close()
+            return
+
+        # No await between adding the connection and writing the bitfield:
+        # any piece we finish later is announced by a ``have`` that is queued
+        # behind the bitfield, so the bitfield is always the first message.
+        self.connections[peer_id] = conn
+        self._awaiting_first_message.add(peer_id)
+        if inbound:
+            self.peer_logger.log_connected_from(peer_id)
+        else:
+            self.peer_logger.log_connect_to(peer_id)
+        await conn.send_bitfield(self.piece_manager.bitfield)
+
+        self._task_group.create_task(
+            self._reader_task(conn), name=f"reader-{peer_id}"
+        )
 
     async def _reader_task(self, conn: Connection) -> None:
         """Read messages from *conn* forever and dispatch each one.
@@ -153,8 +215,28 @@ class PeerProcess:
         Exits on EOF, a closed socket, or cancellation. A
         :class:`messages.ProtocolError` from one neighbour closes that
         connection only; it must not take down the peer.
+
+        The connection stays in ``connections`` after it closes, so its
+        final bitfield still counts towards termination.
         """
-        raise NotImplementedError
+        released: Optional[int] = None
+        try:
+            while True:
+                msg_type, payload = await conn.read_message()
+                await self.dispatch(conn, msg_type, payload)
+        except messages.ProtocolError as err:
+            debug(f"protocol error from peer {conn.remote_id}: {err}")
+        except CONNECTION_LOST_ERRORS as err:
+            if not self._shutdown_started:
+                debug(f"lost connection to peer {conn.remote_id}: {err!r}")
+        finally:
+            conn.peer_interested = False
+            released = self._release_request(conn)
+            await conn.close()
+
+        # Only reached on a normal exit, never on cancellation.
+        if released is not None and not self._shutdown_started:
+            await self._request_from_idle_neighbors()
 
     async def dispatch(self, conn: Connection, msg_type: int, payload: bytes) -> None:
         """Decode *payload* and route it to the matching ``handle_*`` method.
@@ -164,7 +246,33 @@ class PeerProcess:
         messages.ProtocolError
             Unknown type, or a payload the type cannot carry.
         """
-        raise NotImplementedError
+        value = messages.parse_payload(msg_type, payload)
+        try:
+            if msg_type == messages.CHOKE:
+                await self.handle_choke(conn)
+            elif msg_type == messages.UNCHOKE:
+                await self.handle_unchoke(conn)
+            elif msg_type == messages.INTERESTED:
+                await self.handle_interested(conn)
+            elif msg_type == messages.NOT_INTERESTED:
+                await self.handle_not_interested(conn)
+            elif msg_type == messages.HAVE:
+                assert isinstance(value, int)
+                await self.handle_have(conn, self._check_index(value))
+            elif msg_type == messages.BITFIELD:
+                assert isinstance(value, bytes)
+                await self.handle_bitfield(conn, value)
+            elif msg_type == messages.REQUEST:
+                assert isinstance(value, int)
+                await self.handle_request(conn, self._check_index(value))
+            elif msg_type == messages.PIECE:
+                assert isinstance(value, tuple)
+                index, data = value
+                await self.handle_piece(conn, self._check_index(index), data)
+            else:
+                raise messages.ProtocolError(f"unknown message type {msg_type}")
+        finally:
+            self._awaiting_first_message.discard(conn.remote_id)
 
     # --- message handlers --------------------------------------------------
 
@@ -175,7 +283,23 @@ class PeerProcess:
         arriving later is a protocol error. A neighbour with no pieces sends
         none at all, which is why ``their_bitfield`` starts all-zero.
         """
-        raise NotImplementedError
+        if conn.remote_id not in self._awaiting_first_message:
+            raise messages.ProtocolError(
+                "bitfield is only legal as the first message"
+            )
+        try:
+            conn.their_bitfield = Bitfield.from_bytes(
+                bitfield_bytes, self.common.num_pieces
+            )
+        except ValueError as err:
+            raise messages.ProtocolError(str(err)) from err
+
+        # Always reply, even when our interest flag does not change.
+        interested = bool(
+            self.piece_manager.interesting_pieces(conn.their_bitfield)
+        )
+        await self._send_interest(conn, interested)
+        self._check_termination()
 
     async def handle_have(self, conn: Connection, index: int) -> None:
         """Set *index* in their bitfield, log it, re-evaluate interest.
@@ -184,11 +308,17 @@ class PeerProcess:
         and we were not interested, send ``interested``. A ``have`` that
         completes their bitfield may make us terminable -- check.
         """
-        raise NotImplementedError
+        conn.their_bitfield.set(index)
+        self.peer_logger.log_have(conn.remote_id, index)
+        await self.update_interest(conn)
+        # They may now have something to give us on an unchoked, idle link.
+        await self.request_next(conn)
+        self._check_termination()
 
     async def handle_interested(self, conn: Connection) -> None:
         """Set ``peer_interested`` and log ``received the 'interested'``."""
-        raise NotImplementedError
+        conn.peer_interested = True
+        self.peer_logger.log_interested(conn.remote_id)
 
     async def handle_not_interested(self, conn: Connection) -> None:
         """Clear ``peer_interested`` and log the ``not interested`` line.
@@ -196,7 +326,8 @@ class PeerProcess:
         The neighbour stays eligible for nothing until it is interested
         again; the next timer tick will choke it if it was unchoked.
         """
-        raise NotImplementedError
+        conn.peer_interested = False
+        self.peer_logger.log_not_interested(conn.remote_id)
 
     async def handle_choke(self, conn: Connection) -> None:
         """Mark us choked and release any outstanding request.
@@ -205,7 +336,12 @@ class PeerProcess:
         arrive is removed from ``requested``, so the piece returns to the
         requestable pool for other neighbours.
         """
-        raise NotImplementedError
+        conn.peer_choking = True
+        self.peer_logger.log_choked_by(conn.remote_id)
+        if self._release_request(conn) is not None:
+            # Another unchoked neighbour may be idle only because this piece
+            # was taken; without a nudge it could wait forever for a ``have``.
+            await self._request_from_idle_neighbors()
 
     async def handle_unchoke(self, conn: Connection) -> None:
         """Mark us unchoked, log it, and send one request.
@@ -214,7 +350,9 @@ class PeerProcess:
         nothing interesting to ask this neighbour for, send nothing and wait
         for a ``have``.
         """
-        raise NotImplementedError
+        conn.peer_choking = False
+        self.peer_logger.log_unchoked_by(conn.remote_id)
+        await self.request_next(conn)
 
     async def handle_request(self, conn: Connection, index: int) -> None:
         """Serve piece *index* unless we are choking them.
@@ -223,7 +361,10 @@ class PeerProcess:
         ``choke``), as is a request for a piece we do not have. There is no
         ``cancel`` message and no pipelining: one piece, one reply.
         """
-        raise NotImplementedError
+        if conn.am_choking or not self.piece_manager.has_piece(index):
+            return
+        data = self.piece_manager.read_piece(index)
+        await conn.send(messages.build_piece(index, data))
 
     async def handle_piece(self, conn: Connection, index: int, data: bytes) -> None:
         """Store the piece, broadcast ``have``, re-evaluate, request again.
@@ -244,7 +385,32 @@ class PeerProcess:
 
         A duplicate or unrequested piece is dropped after step 1.
         """
-        raise NotImplementedError
+        conn.credit_bytes(len(data))
+
+        expected = self.piece_manager.piece_length(index)
+        if len(data) != expected:
+            raise messages.ProtocolError(
+                f"piece {index} is {len(data)} bytes, expected {expected}"
+            )
+        if conn.pending_request != index or self.piece_manager.has_piece(index):
+            debug(f"dropping unrequested piece {index} from peer {conn.remote_id}")
+            return
+
+        self.piece_manager.write_piece(index, data)
+        self.requested.discard(index)
+        conn.pending_request = None
+
+        self.peer_logger.log_downloaded(
+            conn.remote_id, index, self.piece_manager.count()
+        )
+        if self.piece_manager.is_complete():
+            self.peer_logger.log_complete()
+
+        await self.broadcast_have(index)
+        for neighbor in list(self.connections.values()):
+            await self.update_interest(neighbor)
+        await self.request_next(conn)
+        self._check_termination()
 
     # --- protocol helpers --------------------------------------------------
 
@@ -256,7 +422,13 @@ class PeerProcess:
         nothing to ask for *right now* still counts as interesting. Sends
         only when the flag flips, to avoid a storm of redundant messages.
         """
-        raise NotImplementedError
+        if conn.is_closed():
+            return
+        interested = bool(
+            self.piece_manager.interesting_pieces(conn.their_bitfield)
+        )
+        if interested != conn.am_interested:
+            await self._send_interest(conn, interested)
 
     def pick_piece_to_request(self, conn: Connection) -> Optional[int]:
         """Pick a random piece to ask *conn* for, or ``None``.
@@ -265,7 +437,14 @@ class PeerProcess:
         ``requested``. Chosen uniformly at random with ``self.rng`` -- no
         rarest-first.
         """
-        raise NotImplementedError
+        candidates = [
+            index
+            for index in self.piece_manager.interesting_pieces(conn.their_bitfield)
+            if index not in self.requested
+        ]
+        if not candidates:
+            return None
+        return self.rng.choice(candidates)
 
     async def request_next(self, conn: Connection) -> None:
         """Send one ``request`` to *conn* if it is appropriate.
@@ -275,11 +454,55 @@ class PeerProcess:
         :meth:`pick_piece_to_request` finds nothing. On success, records the
         index in both ``requested`` and ``conn.pending_request``.
         """
-        raise NotImplementedError
+        if (
+            conn.peer_choking
+            or conn.pending_request is not None
+            or conn.is_closed()
+        ):
+            return
+        index = self.pick_piece_to_request(conn)
+        if index is None:
+            return
+        # Claim the piece before the await so no other task picks it too.
+        self.requested.add(index)
+        conn.pending_request = index
+        await conn.send(messages.build_request(index))
 
     async def broadcast_have(self, index: int) -> None:
         """Send ``have`` for *index* to every connected neighbour."""
-        raise NotImplementedError
+        msg = messages.build_have(index)
+        for conn in list(self.connections.values()):
+            if not conn.is_closed():
+                await conn.send(msg)
+
+    async def _send_interest(self, conn: Connection, interested: bool) -> None:
+        """Set ``am_interested`` and send the matching message to *conn*."""
+        conn.am_interested = interested
+        if interested:
+            await conn.send(messages.build_interested())
+        else:
+            await conn.send(messages.build_not_interested())
+
+    def _release_request(self, conn: Connection) -> Optional[int]:
+        """Return *conn*'s outstanding request to the pool; give its index."""
+        index = conn.pending_request
+        if index is not None:
+            self.requested.discard(index)
+            conn.pending_request = None
+        return index
+
+    async def _request_from_idle_neighbors(self) -> None:
+        """Give every unchoked neighbour with no request out a chance to ask."""
+        for conn in list(self.connections.values()):
+            await self.request_next(conn)
+
+    def _check_index(self, index: int) -> int:
+        """Return *index*, or raise ProtocolError if no such piece exists."""
+        if not 0 <= index < self.common.num_pieces:
+            raise messages.ProtocolError(
+                f"piece index {index} outside range({self.common.num_pieces})"
+            )
+        return index
 
     # --- scheduler callbacks -----------------------------------------------
 
@@ -357,6 +580,17 @@ class PeerProcess:
                 return False
 
         return True
+
+    def _check_termination(self) -> None:
+        """Schedule :meth:`shutdown` once everyone has the complete file.
+
+        Runs shutdown as its own task, so the reader that noticed is not
+        blocked for the grace period and keeps serving requests.
+        """
+        if self._shutdown_started or self._task_group is None:
+            return
+        if self.all_peers_have_complete_file():
+            self._task_group.create_task(self.shutdown(), name="shutdown")
 
     async def shutdown(self) -> None:
         """Close peer resources and stop the run task."""
