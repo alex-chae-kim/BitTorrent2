@@ -1,22 +1,6 @@
-"""One TCP connection to one neighbour.
+"""Manage one TCP connection to a neighbour.
 
-Responsibility
---------------
-Transport plus per-neighbour bookkeeping: perform the handshake, read framed
-messages, serialise writes, and hold the flags that describe this link
-(choked/interested in both directions, their bitfield, bytes received this
-interval, the one outstanding request).
-
-This module must NOT:
-  * decide anything -- who to choke, what to request, when to terminate, what
-    to log all live in peerProcess.py / scheduler.py;
-  * write to the graded log;
-  * import scheduler.py or peerProcess.py.
-
-Concurrency model: asyncio. One reader task per connection awaits
-:meth:`Connection.read_message` in a loop; every write goes through
-:meth:`Connection.send`, which holds a lock so two tasks can never interleave
-bytes of two messages on the same socket.
+Handles handshakes, framed messages, and per-neighbour protocol state.
 """
 
 # Owner: Ethan
@@ -26,21 +10,15 @@ from __future__ import annotations
 import asyncio
 import sys
 from typing import Awaitable, Callable, Optional
-import math
 
 import messages
 from config import PeerInfo
 from piece_manager import BITS_PER_BYTE, Bitfield
 
 HANDSHAKE_TIMEOUT = 30.0
-
-# Seconds between dial attempts when an earlier peer is not listening yet.
 CONNECT_RETRY_DELAY = 1.0
-
-# Upper bound on a frame's length field when piece_size is not given.
 DEFAULT_MAX_MESSAGE_LEN = 16 * 1024 * 1024
 
-# New type handling a connection that can use async
 ConnectionHandler = Callable[["Connection"], Awaitable[None]]
 
 
@@ -65,7 +43,7 @@ class Connection:
         if piece_size is None:
             self.max_message_len = DEFAULT_MAX_MESSAGE_LEN
         else:
-            bitfield_len = int(math.ceil(num_pieces // BITS_PER_BYTE) )
+            bitfield_len = (num_pieces + BITS_PER_BYTE - 1) // BITS_PER_BYTE
             self.max_message_len = messages.TYPE_LEN + max(messages.INDEX_LEN + piece_size, bitfield_len)
 
     async def perform_handshake(self, my_id: int, expected_id: Optional[int] = None) -> int:
