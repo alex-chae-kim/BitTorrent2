@@ -28,7 +28,7 @@ BITFIELD = 5
 REQUEST = 6
 PIECE = 7
 
-#: Human-readable names, for debug output only -- never for the graded log.
+#: Human-readable names, for debug output only.
 TYPE_NAMES: dict[int, str] = {
     CHOKE: "choke",
     UNCHOKE: "unchoke",
