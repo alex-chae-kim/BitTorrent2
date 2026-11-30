@@ -82,12 +82,12 @@ in both places.
 | Module | Owner | Responsibility | May import |
 | --- | --- | --- | --- |
 | `config.py` | Blake | Parse `Common.cfg` / `PeerInfo.cfg`; `peers_before` | stdlib only |
-| `piece_manager.py` | Ethan | Bitfield + pieces on disk in `peer_<ID>/` | `config` |
+| `piece_manager.py` | Ethan, Alex | Bitfield + pieces on disk in `peer_<ID>/` | `config` |
 | `logger.py` | Alex | The graded log, exact wording | stdlib only |
 | `messages.py` | Ethan | Handshake and message framing | stdlib only |
 | `connection.py` | Ethan | One TCP link per neighbour; transport only | `config`, `messages`, `piece_manager` |
 | `scheduler.py` | Blake | Preferred / optimistic selection, timer loops | stdlib only |
-| `peerProcess.py` | Shared | Startup, shared state, handlers, termination | all of the above |
+| `peerProcess.py` | Blake, Alex | Startup, shared state, handlers, termination | all of the above |
 | `scripts/` | Unclaimed | Test file, clean, verify | -- |
 | Integration | Shared | End-to-end runs, multi-host testing | -- |
 
