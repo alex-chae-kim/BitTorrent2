@@ -40,7 +40,7 @@ TYPE_NAMES: dict[int, str] = {
     PIECE: "piece",
 }
 
-#: Types that carry no payload at all.
+#Types that carry no payload at all.
 EMPTY_PAYLOAD_TYPES = frozenset({CHOKE, UNCHOKE, INTERESTED, NOT_INTERESTED})
 
 # --- handshake -------------------------------------------------------------
