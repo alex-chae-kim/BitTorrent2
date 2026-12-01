@@ -1,34 +1,28 @@
 # BitTorrent-style P2P File Sharing
 
-A simplified BitTorrent clone in Python 3.11 (standard library only). Each
+A simplified BitTorrent clone in Python 3.11. Each
 peer runs as its own process, connects to every other peer, exchanges
 bitfields, and trades whole pieces of one shared file under a
 choke/unchoke policy driven by download rate plus a periodic random
 "optimistic" unchoke. A peer exits once it and all of its neighbours hold the
 complete file.
 
-Concurrency model: **asyncio**, one event loop per peer -- one reader task per
+Concurrency model: **asyncio**, one event loop per peer, one reader task per
 connection, two timer loops, all inside a single `asyncio.TaskGroup`
-(Python 3.11+).
-
-> Status: implementation in progress. The config parsing and peer-order
-> helpers in `config.py` are implemented; most functions in the other core
-> modules and helper scripts remain unimplemented. See the TODO list for
-> outstanding work.
 
 ## Layout
 
 ```
 Common.cfg          shared parameters (k, p, m, file name/size, piece size)
-PeerInfo.cfg        peer ID, host, port, hasFile -- in start order
-peerProcess.py      entry point + shared state + message handlers
+PeerInfo.cfg        peer ID, host, port, hasFile, (in start order)
+peerProcess.py      entry point, shared state, message handlers
 config.py           config parsing
 messages.py         wire format (handshake + framed messages)
-piece_manager.py    bitfield + on-disk pieces in peer_<ID>/
+piece_manager.py    bitfield, on-disk pieces in peer_<ID>/
 logger.py           the graded log_peer_<ID>.log
 connection.py       one TCP connection per neighbour
 scheduler.py        preferred / optimistic neighbour selection
-scripts/            test-file generation, clean, verify
+scripts/            test-file generation, verify
 ```
 
 ## Running locally
@@ -64,20 +58,10 @@ pieces to `peer_<peerID>/` and its log to `log_peer_<peerID>.log` there.
    tail -n 5 log_peer_*.log
    ```
 
-4. Reset between runs (keeps the seed's file):
-
-   ```bash
-   scripts/clean.sh
-   ```
-
 Running fewer than six peers is fine -- trim `PeerInfo.cfg` to the peers you
 intend to start, since `all_peers_have_complete_file` waits for every peer listed there.
 
 ## Module ownership
-
-Modules start unclaimed. To claim one, replace `Unclaimed` with your name in
-this table and in the file's `Owner` marker. For shared work, list the names
-in both places.
 
 | Module | Owner | Responsibility | May import |
 | --- | --- | --- | --- |
@@ -88,34 +72,10 @@ in both places.
 | `connection.py` | Ethan | One TCP link per neighbour; transport only | `config`, `messages`, `piece_manager` |
 | `scheduler.py` | Blake | Preferred / optimistic selection, timer loops | stdlib only |
 | `peerProcess.py` | Blake, Alex | Startup, shared state, handlers, termination | all of the above |
-| `scripts/` | Unclaimed | Test file, clean, verify | -- |
-| Integration | Shared | End-to-end runs, multi-host testing | -- |
+| `scripts/` | Blake, Alex | Test file, clean, verify | -- |
+| Integration | Blake, Alex, Ethan | End-to-end runs, multi-host testing | -- |
 
-**Dependency rule:** dependencies point downward only. `config`, `messages`,
-`piece_manager` and `logger` must never import `connection`, `scheduler` or
-`peerProcess`. That is what keeps the bottom four modules unit-testable
-without a socket.
 
 **Log rule:** the format strings in `logger.py` come from the spec and are
-matched by the grader. Change them only to fix a mismatch with the spec, never
-for taste, and never write anything else to the log file -- debug output goes
+matched by the grader. Change them only to fix a mismatch with the spec and never write anything else to the log file -- debug output goes
 to stderr via `logger.debug`.
-
-## TODO
-
-- [ ] **Add unit tests.** Create a `tests/` directory with `unittest` coverage
-   for the modules. Run the suite with
-   `python -m unittest discover -s tests -v`.
-- [ ] **Docker Compose multi-container run.** One service per peer off a
-      single image, a shared volume (or a baked-in copy) for the generated
-      file, and a `PeerInfo.cfg` whose hosts are the service names instead of
-      `localhost`. Start order: `depends_on` is not enough on its own, because
-      a peer must be *listening*, not merely started -- rely on
-      `connect_to(..., retries=...)`.
-- [ ] **Multi-host testing** (lab machines / VMs). Confirm `LISTEN_HOST`
-      binding works off-loopback, replace the hosts in `PeerInfo.cfg` with
-      real hostnames, and check that the ports are open. Add a small
-      `scripts/run_remote.sh` to start peers over SSH in `PeerInfo.cfg` order.
-- [ ] Decide whether to split the handlers out of `peerProcess.py` into
-      `protocol.py` (see the note in its docstring) once they are real code.
-- [ ] Add a timing/throughput summary to `verify.sh` for the report.
