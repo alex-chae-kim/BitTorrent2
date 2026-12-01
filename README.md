@@ -54,7 +54,7 @@ pieces to `peer_<peerID>/` and its log to `log_peer_<peerID>.log` there.
 3. When the peers exit, check the result and the logs:
 
    ```bash
-   scripts/verify.sh
+   ./verify_peers.sh <peer_id_a> <peer_id_b>
    tail -n 5 log_peer_*.log
    ```
 
